@@ -1,140 +1,183 @@
-\"\"\"
-Intrusion Detection Simulator (ML Demo)
-- Synthetic CPS traffic generator
-- Train/test split
-- Logistic Regression baseline
-- Metrics: Confusion matrix, precision/recall/F1, ROC-AUC
-- Reproducible, no external data
+"""Intrusion detection on synthetic cyber-physical (CPS) network traffic.
 
-Author: [Your Name]
-License: MIT (or your preference)
-\"\"\"
+Compares three detectors on two scenarios and reports metrics that stay
+honest under class imbalance:
+
+Detectors
+  * threshold    rule-based anomaly score: largest z-score against normal
+                 training traffic (needs no attack labels)
+  * logreg       logistic regression (supervised)
+  * forest       random forest (supervised)
+
+Scenarios
+  * easy         loud attacks, 18% attack rate; features barely overlap
+  * realistic    stealthy attacks that mimic normal traffic, 3% attack rate
+
+Metrics
+  * ROC-AUC
+  * PR-AUC (average precision); its chance level is the attack rate
+  * recall at a 1% false-positive rate, i.e. what an analyst would see if
+    the alert budget allows 1 false alarm per 100 normal packets
+
+The point: on the easy scenario every detector looks near perfect, which says
+more about the data than the detector. The realistic scenario separates them.
+
+Usage:
+    python ids_demo_ml.py              # both scenarios, writes roc_pr_curves.png
+    python ids_demo_ml.py --no-plot
+
+Author: Abidemi Kuburat Adedeji. License: MIT.
+"""
 
 from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+
 import numpy as np
-from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import StandardScaler
+from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import (
-    classification_report,
-    confusion_matrix,
-    roc_auc_score,
-    roc_curve,
+from sklearn.metrics import average_precision_score, roc_auc_score, roc_curve
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+FEATURES = ["signal_amp", "jitter_ms", "pkt_size", "src_entropy", "dst_role"]
+NUMERIC = slice(0, 4)
+ROLE = 4  # 0 = HMI, 1 = PLC, 2 = historian
+
+
+@dataclass(frozen=True)
+class Scenario:
+    name: str
+    attack_ratio: float
+    stealth: float  # 0 = loud attacks, 1 = attacks identical to normal traffic
+
+
+SCENARIOS = (
+    Scenario("easy", attack_ratio=0.18, stealth=0.0),
+    Scenario("realistic", attack_ratio=0.03, stealth=0.8),
 )
-import matplotlib.pyplot as plt
-import sys
 
 
-def generate_synthetic_cps(
-    n: int = 5000,
-    attack_ratio: float = 0.18,
-    seed: int = 42,
-) -> tuple[np.ndarray, np.ndarray]:
-    \"\"\"
-    Create synthetic CPS 'packets' with mixed numeric features.
-
-    Features (example):
-      - signal_amp:     amplitude of control/telemetry signal
-      - jitter_ms:      timing jitter (ms)
-      - pkt_size:       packet size (bytes)
-      - src_entropy:    Shannon entropy proxy (header variability)
-      - dst_role:       encoded role of destination (0=HMI, 1=PLC, 2=Historian)
-
-    Label:
-      - y=1 attack, y=0 normal
-    \"\"\"
+def generate_traffic(n: int, scenario: Scenario, seed: int) -> tuple[np.ndarray, np.ndarray]:
+    """Synthetic CPS packets. Attack features are pulled toward normal by `stealth`."""
     rng = np.random.default_rng(seed)
-    y = (rng.random(n) < attack_ratio).astype(int)
+    y = (rng.random(n) < scenario.attack_ratio).astype(int)
+    s = scenario.stealth
 
-    # Base distributions
-    signal_normal = rng.normal(40, 8, n)      # normal signals
-    signal_attack = rng.normal(95, 10, n)     # amplified/abnormal
+    def mix(normal_mean: float, attack_mean: float) -> float:
+        return attack_mean + s * (normal_mean - attack_mean)
 
-    jitter_normal = rng.gamma(2.0, 3.0, n)    # small jitter
-    jitter_attack = rng.gamma(4.0, 5.0, n)    # larger jitter
-
-    size_normal = rng.normal(450, 60, n)      # bytes
-    size_attack = rng.normal(700, 90, n)      # bigger payloads
-
-    entropy_normal = rng.normal(2.2, 0.3, n)
-    entropy_attack = rng.normal(3.1, 0.4, n)
-
-    dst_role = rng.integers(0, 3, n)          # categorical 0..2
-
-    # Mix by label
-    signal = np.where(y == 1, signal_attack, signal_normal)
-    jitter = np.where(y == 1, jitter_attack, jitter_normal)
-    size = np.where(y == 1, size_attack, size_normal)
-    entropy = np.where(y == 1, entropy_attack, entropy_normal)
-
-    # Mild correlations & noise
-    corr = 0.15 * (signal - signal.mean()) + 0.1 * (size - size.mean())
-    jitter = jitter + corr / 10
-    entropy = entropy + np.random.default_rng(seed+1).normal(0, 0.05, n)
-
-    X = np.column_stack([signal, jitter, size, entropy, dst_role])
-    return X.astype(float), y
+    signal = np.where(y == 1, rng.normal(mix(40, 95), 10, n), rng.normal(40, 8, n))
+    jitter = np.where(y == 1, rng.gamma(2.0 + 2.0 * (1 - s), 3.0 + 2.0 * (1 - s), n), rng.gamma(2.0, 3.0, n))
+    size = np.where(y == 1, rng.normal(mix(450, 700), 80, n), rng.normal(450, 60, n))
+    entropy = np.where(y == 1, rng.normal(mix(2.2, 3.1), 0.35, n), rng.normal(2.2, 0.3, n))
+    # Attacks favour PLCs (they target control), normal traffic is spread evenly.
+    role = np.where(y == 1, rng.choice(3, n, p=[0.2, 0.6, 0.2]), rng.integers(0, 3, n))
+    X = np.column_stack([signal, jitter, size, entropy, role]).astype(float)
+    return X, y
 
 
-def train_baseline(
-    X: np.ndarray,
-    y: np.ndarray,
-    seed: int = 7,
-    plot: bool = True,
-) -> dict:
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.25, stratify=y, random_state=seed
-    )
-
-    # Scale numeric columns (exclude last column: dst_role categorical)
-    scaler = StandardScaler()
-    X_train_num = scaler.fit_transform(X_train[:, :4])
-    X_test_num = scaler.transform(X_test[:, :4])
-
-    X_train_proc = np.column_stack([X_train_num, X_train[:, 4]])
-    X_test_proc = np.column_stack([X_test_num, X_test[:, 4]])
-
-    clf = LogisticRegression(max_iter=200, n_jobs=None)
-    clf.fit(X_train_proc, y_train)
-
-    y_pred = clf.predict(X_test_proc)
-    y_prob = clf.predict_proba(X_test_proc)[:, 1]
-
-    cm = confusion_matrix(y_test, y_pred)
-    report = classification_report(y_test, y_pred, digits=3)
-    auc = roc_auc_score(y_test, y_prob)
-
-    print("=== Confusion Matrix ===")
-    print(cm)
-    print("\n=== Classification Report ===")
-    print(report)
-    print(f"ROC-AUC: {auc:.3f}")
-
-    results = {"cm": cm, "report": report, "auc": auc}
-
-    if plot:
-        fpr, tpr, _ = roc_curve(y_test, y_prob)
-        plt.figure()
-        plt.plot(fpr, tpr, label=f"LogReg (AUC={auc:.3f})")
-        plt.plot([0, 1], [0, 1], linestyle="--")
-        plt.xlabel("False Positive Rate")
-        plt.ylabel("True Positive Rate")
-        plt.title("ROC Curve – IDS Baseline")
-        plt.legend(loc="lower right")
-        plt.tight_layout()
-        plt.savefig("roc_curve.png", dpi=160)
-        print("\nSaved ROC curve to roc_curve.png")
-
-    return results
+def recall_at_fpr(y_true: np.ndarray, scores: np.ndarray, max_fpr: float = 0.01) -> float:
+    fpr, tpr, _ = roc_curve(y_true, scores)
+    return float(tpr[fpr <= max_fpr].max())
 
 
-def main():
-    # Basic CLI hooks to tweak size/ratio quickly
-    n = int(sys.argv[1]) if len(sys.argv) > 1 else 5000
-    ratio = float(sys.argv[2]) if len(sys.argv) > 2 else 0.18
+class ThresholdDetector:
+    """Unsupervised rule: score = largest absolute z-score against normal traffic."""
 
-    X, y = generate_synthetic_cps(n=n, attack_ratio=ratio, seed=42)
-    _ = train_baseline(X, y, seed=7, plot=True)
+    def fit(self, X: np.ndarray, y: np.ndarray) -> ThresholdDetector:
+        normal = X[y == 0, NUMERIC]
+        self.mean_ = normal.mean(axis=0)
+        self.std_ = normal.std(axis=0)
+        return self
+
+    def score(self, X: np.ndarray) -> np.ndarray:
+        return np.abs((X[:, NUMERIC] - self.mean_) / self.std_).max(axis=1)
+
+
+def prepare(X_train: np.ndarray, X_test: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Scale numeric features and one-hot encode the destination role."""
+    scaler = StandardScaler().fit(X_train[:, NUMERIC])
+    onehot = OneHotEncoder(categories=[[0.0, 1.0, 2.0]], sparse_output=False).fit(X_train[:, [ROLE]])
+
+    def transform(X: np.ndarray) -> np.ndarray:
+        return np.hstack([scaler.transform(X[:, NUMERIC]), onehot.transform(X[:, [ROLE]])])
+
+    return transform(X_train), transform(X_test)
+
+
+def evaluate(scenario: Scenario, n: int, seed: int) -> dict[str, dict[str, object]]:
+    X, y = generate_traffic(n, scenario, seed)
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.3, stratify=y, random_state=seed)
+    Z_train, Z_test = prepare(X_train, X_test)
+
+    scores = {
+        "threshold": ThresholdDetector().fit(X_train, y_train).score(X_test),
+        "logreg": LogisticRegression(max_iter=1000).fit(Z_train, y_train).predict_proba(Z_test)[:, 1],
+        "forest": RandomForestClassifier(n_estimators=300, min_samples_leaf=3, random_state=seed, n_jobs=-1)
+        .fit(Z_train, y_train)
+        .predict_proba(Z_test)[:, 1],
+    }
+    return {
+        name: {
+            "roc_auc": roc_auc_score(y_test, s),
+            "pr_auc": average_precision_score(y_test, s),
+            "recall_at_1pct_fpr": recall_at_fpr(y_test, s),
+            "y_test": y_test,
+            "scores": s,
+        }
+        for name, s in scores.items()
+    }
+
+
+def plot(results: dict[str, dict[str, dict[str, object]]], path: str) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from sklearn.metrics import precision_recall_curve
+
+    fig, axes = plt.subplots(2, 2, figsize=(10, 8))
+    for row, (scenario, by_model) in enumerate(results.items()):
+        roc_ax, pr_ax = axes[row]
+        for model, r in by_model.items():
+            y_true, s = r["y_test"], r["scores"]
+            fpr, tpr, _ = roc_curve(y_true, s)
+            prec, rec, _ = precision_recall_curve(y_true, s)
+            roc_ax.plot(fpr, tpr, label=f"{model} (AUC {r['roc_auc']:.3f})")
+            pr_ax.plot(rec, prec, label=f"{model} (AP {r['pr_auc']:.3f})")
+        base_rate = float(np.mean(next(iter(by_model.values()))["y_test"]))
+        roc_ax.plot([0, 1], [0, 1], "k--", linewidth=0.8)
+        pr_ax.axhline(base_rate, color="k", linestyle="--", linewidth=0.8, label=f"chance ({base_rate:.2f})")
+        roc_ax.set(title=f"ROC: {scenario}", xlabel="False positive rate", ylabel="True positive rate")
+        pr_ax.set(title=f"Precision-recall: {scenario}", xlabel="Recall", ylabel="Precision")
+        roc_ax.legend(loc="lower right", fontsize=8)
+        pr_ax.legend(loc="lower left", fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    print(f"\nSaved {path}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--n", type=int, default=20_000, help="packets per scenario (default 20000)")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--no-plot", action="store_true")
+    args = parser.parse_args()
+
+    results = {sc.name: evaluate(sc, args.n, args.seed) for sc in SCENARIOS}
+
+    print(f"{'scenario':<10} {'detector':<10} {'ROC-AUC':>8} {'PR-AUC':>8} {'recall@1%FPR':>13}")
+    for scenario, by_model in results.items():
+        for model, r in by_model.items():
+            print(
+                f"{scenario:<10} {model:<10} {r['roc_auc']:>8.3f} {r['pr_auc']:>8.3f} "
+                f"{r['recall_at_1pct_fpr']:>13.3f}"
+            )
+
+    if not args.no_plot:
+        plot(results, "roc_pr_curves.png")
 
 
 if __name__ == "__main__":
